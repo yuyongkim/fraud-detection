@@ -27,29 +27,35 @@ def score_transactions(transactions: pd.DataFrame, accounts: pd.DataFrame) -> pd
     return model_frame
 
 
+LABEL_ORDER = ["high", "medium", "low"]
+
+
 def summarize_results(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.DataFrame:
+    """One row per risk label (high, medium, low) with counts and chargeback loss dollars."""
+    # One row per transaction, so duplicate chargeback rows cannot double count.
+    losses = chargebacks.groupby("transaction_id", as_index=False)["loss_amount_usd"].sum()
+    merged = scored.merge(losses, on="transaction_id", how="left")
+    merged["is_chargeback"] = merged["loss_amount_usd"].notna().astype(int)
+    merged["loss_amount_usd"] = merged["loss_amount_usd"].fillna(0)
+
     summary = (
-        scored.groupby("risk_label", as_index=False)
+        merged.groupby("risk_label")
         .agg(
             transactions=("transaction_id", "count"),
             total_amount_usd=("amount_usd", "sum"),
             avg_amount_usd=("amount_usd", "mean"),
+            chargebacks=("is_chargeback", "sum"),
+            fraud_loss_usd=("loss_amount_usd", "sum"),
         )
-        .sort_values("risk_label")
+        .reindex(LABEL_ORDER)  # keep high, medium, low even when a label is empty
+        .fillna(0)
+        .reset_index()
     )
-
-    known_fraud = scored.merge(chargebacks[["transaction_id"]], on="transaction_id", how="left", indicator=True)
-    known_fraud["is_chargeback"] = (known_fraud["_merge"] == "both").astype(int)
-
-    fraud_by_label = (
-        known_fraud.groupby("risk_label", as_index=False)
-        .agg(
-            chargebacks=("is_chargeback", "sum")
-        )
-    )
-
-    summary = summary.merge(fraud_by_label, on="risk_label", how="left")
-    summary["chargeback_rate"] = summary["chargebacks"] / summary["transactions"]
+    summary["transactions"] = summary["transactions"].astype(int)
+    summary["chargebacks"] = summary["chargebacks"].astype(int)
+    summary["chargeback_rate"] = (
+        summary["chargebacks"] / summary["transactions"].where(summary["transactions"] > 0)
+    ).fillna(0)
     return summary
 
 
